@@ -1,0 +1,472 @@
+
+Install deps:
+  pip install yfinance pandas numpy scikit-learn tensorflow ta
+
+Notes:
+- This script is a reference implementation. Validate before live trading.
+- If "dping" was intended as a ticker, add it to --tickers as appropriate.
+"""
+
+from __future__ import annotations
+import os
+import math
+import json
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import List, Tuple, Dict, Optional
+
+import numpy as np
+import pandas as pd
+
+# Silence TF logs before importing tensorflow
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+try:
+    import tensorflow as tf
+    from tensorflow.keras import layers, models, callbacks
+except Exception as e:
+    raise SystemExit("TensorFlow is required. Install with: pip install tensorflow")
+
+try:
+    import yfinance as yf
+except Exception:
+    raise SystemExit("yfinance is required. Install with: pip install yfinance")
+
+try:
+    from sklearn.preprocessing import MinMaxScaler
+    from sklearn.metrics import accuracy_score
+except Exception:
+    raise SystemExit("scikit-learn is required. Install with: pip install scikit-learn")
+
+try:
+    import ta  # technical analysis lib
+except Exception:
+    raise SystemExit("ta is required. Install with: pip install ta")
+
+# ----------------------------
+# Helpers & Config
+# ----------------------------
+
+SEED = 42
+np.random.seed(SEED)
+
+def ensure_dir(p: str):
+    if p and not os.path.isdir(p):
+        os.makedirs(p, exist_ok=True)
+
+@dataclass
+class ModelConfig:
+    seq_len: int = 60
+    epochs: int = 20
+    batch_size: int = 64
+    lr: float = 1e-3
+    dropout: float = 0.2
+    hidden: int = 64
+    threshold: float = 0.0  # decision threshold on predicted next-day return
+
+@dataclass
+class PriceActionConfig:
+    ma_fast: int = 10
+    ma_slow: int = 50
+    rsi_period: int = 14
+    rsi_long: float = 55.0
+    rsi_short: float = 45.0
+    macd_fast: int = 12
+    macd_slow: int = 26
+    macd_signal: int = 9
+    atr_period: int = 14
+
+@dataclass
+class RiskConfig:
+    risk_per_trade: float = 0.01  # 1% of equity
+    rr: float = 2.0               # 1:2 risk-reward
+
+# ----------------------------
+# Data & Features
+# ----------------------------
+
+def download_ohlcv(ticker: str, start: str, end: Optional[str] = None) -> pd.DataFrame:
+    df = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=False, interval="1d")
+    if df.empty:
+        raise ValueError(f"No data for {ticker}")
+    df = df.rename(columns={
+        'Open': 'open', 'High': 'high', 'Low': 'low', 'Close': 'close', 'Adj Close': 'adj_close', 'Volume': 'volume'
+    })
+    df.index.name = 'date'
+    return df
+
+def add_indicators(df: pd.DataFrame, pacfg: PriceActionConfig) -> pd.DataFrame:
+    # Moving averages
+    df['ma_fast'] = df['close'].rolling(pacfg.ma_fast).mean()
+    df['ma_slow'] = df['close'].rolling(pacfg.ma_slow).mean()
+
+    # RSI
+    df['rsi'] = ta.momentum.RSIIndicator(close=df['close'], window=pacfg.rsi_period).rsi()
+
+    # MACD
+    macd = ta.trend.MACD(close=df['close'], window_slow=pacfg.macd_slow,
+                         window_fast=pacfg.macd_fast, window_sign=pacfg.macd_signal)
+    df['macd'] = macd.macd()
+    df['macd_signal'] = macd.macd_signal()
+
+    # ATR
+    df['atr'] = ta.volatility.AverageTrueRange(high=df['high'], low=df['low'], close=df['close'],
+                                               window=pacfg.atr_period).average_true_range()
+
+    # Candle bodies & patterns (basic)
+    body = (df['close'] - df['open']).abs()
+    rng = (df['high'] - df['low']).replace(0, np.nan)
+    df['body_ratio'] = body / rng
+
+    # Bullish/Bearish engulfing
+    o, c = df['open'], df['close']
+    prev_o, prev_c = o.shift(1), c.shift(1)
+    df['bull_engulf'] = ((c > o) & (prev_c < prev_o) & (c >= prev_o) & (o <= prev_c)).astype(int)
+    df['bear_engulf'] = ((c < o) & (prev_c > prev_o) & (c <= prev_o) & (o >= prev_c)).astype(int)
+
+    # Returns (targets)
+    df['ret_1d'] = df['close'].pct_change()
+    df['fwd_ret_1d'] = df['close'].pct_change().shift(-1)
+
+    return df.dropna()
+
+# ----------------------------
+# LSTM Dataset
+# ----------------------------
+
+def build_sequences(df: pd.DataFrame, features: List[str], target: str, seq_len: int) -> Tuple[np.ndarray, np.ndarray, MinMaxScaler]:
+    scaler = MinMaxScaler()
+    X_all = scaler.fit_transform(df[features].values)
+    y_all = df[target].values
+
+    X, y = [], []
+    for i in range(seq_len, len(df) - 1):  # keep a buffer for forward target
+        X.append(X_all[i - seq_len:i])
+        y.append(y_all[i])
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y, dtype=np.float32).reshape(-1, 1)
+    return X, y, scaler
+
+# ----------------------------
+# Model
+# ----------------------------
+
+def build_lstm(input_shape: Tuple[int, int], cfg: ModelConfig) -> tf.keras.Model:
+    m = models.Sequential([
+        layers.Input(shape=input_shape),
+        layers.LSTM(cfg.hidden, return_sequences=True),
+        layers.Dropout(cfg.dropout),
+        layers.LSTM(cfg.hidden//2),
+        layers.Dropout(cfg.dropout),
+        layers.Dense(32, activation='relu'),
+        layers.Dense(1, activation='tanh')  # predict next-day return (bounded)
+    ])
+    opt = tf.keras.optimizers.Adam(learning_rate=cfg.lr)
+    m.compile(optimizer=opt, loss='mse')
+    return m
+
+# ----------------------------
+# Price Action Confluence
+# ----------------------------
+
+def price_action_signal(row: pd.Series, pacfg: PriceActionConfig) -> int:
+    """Return +1 long, -1 short, 0 neutral based on confluence rules."""
+    long_ok = (
+        row['close'] > row['ma_slow'] and
+        row['ma_fast'] > row['ma_slow'] and
+        row['rsi'] >= pacfg.rsi_long and
+        row['macd'] >= row['macd_signal'] and
+        (row['bull_engulf'] == 1 or row['body_ratio'] > 0.6)
+    )
+    short_ok = (
+        row['close'] < row['ma_slow'] and
+        row['ma_fast'] < row['ma_slow'] and
+        row['rsi'] <= pacfg.rsi_short and
+        row['macd'] <= row['macd_signal'] and
+        (row['bear_engulf'] == 1 or row['body_ratio'] > 0.6)
+    )
+    if long_ok and not short_ok:
+        return 1
+    if short_ok and not long_ok:
+        return -1
+    return 0
+
+# ----------------------------
+# Backtester
+# ----------------------------
+
+def position_size(equity: float, atr: float, risk_per_trade: float, entry: float, stop: float) -> int:
+    risk_dollars = equity * risk_per_trade
+    per_share_risk = abs(entry - stop)
+    if per_share_risk <= 0:
+        return 0
+    qty = int(risk_dollars // per_share_risk)
+    return max(qty, 0)
+
+@dataclass
+class Trade:
+    entry_date: pd.Timestamp
+    exit_date: pd.Timestamp
+    side: str
+    entry: float
+    stop: float
+    take: float
+    qty: int
+    pnl: float
+
+
+def run_backtest(df: pd.DataFrame, signals: pd.Series, risk: RiskConfig, pacfg: PriceActionConfig) -> Tuple[List[Trade], pd.DataFrame]:
+    equity = 100_000.0
+    trades: List[Trade] = []
+    in_pos = False
+    side = None
+    entry = stop = take = 0.0
+    qty = 0
+    entry_date = None
+
+    for i in range(1, len(df)):
+        row_prev = df.iloc[i-1]
+        row = df.iloc[i]
+        sig = signals.iloc[i-1]  # act on yesterday's signal at today's open
+
+        if not in_pos and sig != 0 and not math.isnan(row_prev['atr']):
+            if sig == 1:
+                entry = float(row['open'])
+                stop = float(entry - 1.5 * row_prev['atr'])
+                take = float(entry + 1.5 * row_prev['atr'] * risk.rr)
+                qty = position_size(equity, row_prev['atr'], risk.risk_per_trade, entry, stop)
+                if qty > 0:
+                    in_pos = True
+                    side = 'long'
+                    entry_date = row.name
+            elif sig == -1:
+                entry = float(row['open'])
+                stop = float(entry + 1.5 * row_prev['atr'])
+                take = float(entry - 1.5 * row_prev['atr'] * risk.rr)
+                qty = position_size(equity, row_prev['atr'], risk.risk_per_trade, entry, stop)
+                if qty > 0:
+                    in_pos = True
+                    side = 'short'
+                    entry_date = row.name
+
+        if in_pos:
+            # Intraday high/low approximations using daily bars
+            hit_stop = (row['low'] <= stop) if side == 'long' else (row['high'] >= stop)
+            hit_take = (row['high'] >= take) if side == 'long' else (row['low'] <= take)
+            exit_price = None
+
+            if hit_stop and hit_take:
+                # Assume stop gets hit first (conservative)
+                hit_take = False
+
+            if hit_stop:
+                exit_price = stop
+            elif hit_take:
+                exit_price = take
+            else:
+                # exit EOD for simplicity (can set to hold overnight)
+                exit_price = float(row['close'])
+
+            pnl = 0.0
+            if side == 'long':
+                pnl = (exit_price - entry) * qty
+            else:
+                pnl = (entry - exit_price) * qty
+
+            equity += pnl
+            trades.append(Trade(entry_date, row.name, side, entry, stop, take, qty, pnl))
+            in_pos = False
+            side = None
+
+    curve = pd.DataFrame({
+        'date': df.index[1:len(trades)+1] if len(trades) > 0 else [],
+    })
+    if len(trades) > 0:
+        curve['equity'] = np.cumsum([t.pnl for t in trades]) + 100_000
+        curve.set_index('date', inplace=True)
+    else:
+        curve = pd.DataFrame()
+
+    return trades, curve
+
+# ----------------------------
+# Broker Stub (Alpaca)
+# ----------------------------
+
+class Broker:
+    """Minimal Alpaca broker stub. Set ALPACA_KEY_ID, ALPACA_SECRET_KEY, ALPACA_BASE_URL env vars to enable.
+    For safety, this function only prints orders unless LIVE=1 is set.
+    """
+    def __init__(self):
+        self.key = os.getenv('ALPACA_KEY_ID')
+        self.secret = os.getenv('ALPACA_SECRET_KEY')
+        self.base = os.getenv('ALPACA_BASE_URL', 'https://paper-api.alpaca.markets')
+        self.live = os.getenv('LIVE', '0') == '1'
+        if not self.key or not self.secret:
+            self.enabled = False
+        else:
+            self.enabled = True
+
+    def submit(self, symbol: str, side: str, qty: int, type_: str = 'market', tif: str = 'day'):
+        order = {
+            'symbol': symbol, 'side': side, 'qty': qty, 'type': type_, 'time_in_force': tif
+        }
+        if not self.enabled or not self.live:
+            print("[DRY-RUN] Would submit:", order)
+            return {'status': 'dry-run', 'order': order}
+        # If you want to actually submit orders, implement the POST request here.
+        # Keeping it as a stub to avoid accidental live trading.
+        print("[LIVE] (not implemented to protect you) ->", order)
+        return {'status': 'blocked', 'reason': 'live-execution-disabled'}
+
+# ----------------------------
+# Main pipeline per ticker
+# ----------------------------
+
+def train_and_signal(ticker: str, args, mcfg: ModelConfig, pacfg: PriceActionConfig, risk: RiskConfig,
+                     broker: Broker) -> Dict:
+    print(f"\n=== {ticker} ===")
+    df = download_ohlcv(ticker, start=args.start, end=args.end)
+    df = add_indicators(df, pacfg)
+
+    # Feature set (price + indicators)
+    features = ['open','high','low','close','volume','ma_fast','ma_slow','rsi','macd','macd_signal','atr',
+                'bull_engulf','bear_engulf','body_ratio','ret_1d']
+    target = 'fwd_ret_1d'
+
+    # Train/test split by dates
+    if args.train_until:
+        train_df = df[df.index <= pd.to_datetime(args.train_until)]
+        test_df = df[df.index >= pd.to_datetime(args.test_from)] if args.test_from else df[df.index > pd.to_datetime(args.train_until)]
+    else:
+        split = int(len(df)*0.8)
+        train_df, test_df = df.iloc[:split], df.iloc[split:]
+
+    X_train, y_train, scaler = build_sequences(train_df, features, target, mcfg.seq_len)
+    X_test, y_test, _ = build_sequences(pd.concat([train_df.tail(mcfg.seq_len), test_df]), features, target, mcfg.seq_len)
+
+    model_path = os.path.join(args.models_dir, f"{ticker}_lstm.keras")
+    ensure_dir(args.models_dir)
+
+    if os.path.exists(model_path) and not args.retrain:
+        model = tf.keras.models.load_model(model_path)
+        print("Loaded existing model.")
+    else:
+        model = build_lstm((mcfg.seq_len, len(features)), mcfg)
+        es = callbacks.EarlyStopping(monitor='loss', patience=3, restore_best_weights=True)
+        model.fit(X_train, y_train, epochs=mcfg.epochs, batch_size=mcfg.batch_size, verbose=0, callbacks=[es])
+        model.save(model_path)
+        print("Trained & saved model.")
+
+    # Predictions -> next-day return estimate
+    pred_train = model.predict(X_train, verbose=0).flatten()
+    pred_test = model.predict(X_test, verbose=0).flatten()
+
+    # Align predictions back to dataframe indices
+    train_idx = train_df.index[mcfg.seq_len:mcfg.seq_len+len(pred_train)]
+    test_idx = test_df.index[:len(pred_test)]
+
+    out = df.copy()
+    out.loc[train_idx, 'pred_ret'] = pred_train
+    out.loc[test_idx, 'pred_ret'] = pred_test
+
+    # Price action signal
+    out['pa_sig'] = out.apply(lambda r: price_action_signal(r, pacfg), axis=1)
+
+    # Combined signal: LSTM agrees with PA
+    def combo(row):
+        if pd.isna(row['pred_ret']) or pd.isna(row['pa_sig']):
+            return 0
+        if row['pred_ret'] > mcfg.threshold and row['pa_sig'] == 1:
+            return 1
+        if row['pred_ret'] < -mcfg.threshold and row['pa_sig'] == -1:
+            return -1
+        return 0
+
+    out['signal'] = out.apply(combo, axis=1)
+
+    # Backtest (optional)
+    bt_trades, eq_curve = ([], pd.DataFrame())
+    if args.backtest:
+        bt_trades, eq_curve = run_backtest(out, out['signal'], risk, pacfg)
+        if bt_trades:
+            total_pnl = sum(t.pnl for t in bt_trades)
+            winrate = sum(1 for t in bt_trades if t.pnl > 0) / len(bt_trades)
+            print(f"Backtest: trades={len(bt_trades)} winrate={winrate:.1%} pnl=${total_pnl:,.0f}")
+        else:
+            print("Backtest: no trades generated in test window.")
+
+    # Today’s order suggestion (use today's last available row)
+    last = out.dropna().iloc[-1]
+    order = None
+    if int(last['signal']) != 0 and not math.isnan(last['atr']):
+        if last['signal'] == 1:
+            side = 'buy'
+            entry = float(last['close'])
+            stop = float(entry - 1.5 * last['atr'])
+        else:
+            side = 'sell'
+            entry = float(last['close'])
+            stop = float(entry + 1.5 * last['atr'])
+        qty = position_size(args.equity, last['atr'], risk.risk_per_trade, entry, stop)
+        order = {'symbol': ticker, 'side': side, 'qty': int(qty), 'ref_price': entry}
+        if args.place_orders and qty > 0:
+            broker.submit(ticker, side=side, qty=qty)
+
+    return {
+        'ticker': ticker,
+        'last_date': str(out.index[-1].date()),
+        'order': order,
+        'recent_signal': int(out['signal'].iloc[-1]) if not out['signal'].empty else 0,
+        'backtest_trades': len(bt_trades),
+        'backtest_pnl': float(sum(t.pnl for t in bt_trades)) if bt_trades else 0.0,
+        'winrate': float(sum(1 for t in bt_trades if t.pnl > 0) / len(bt_trades)) if bt_trades else None,
+    }
+
+# ----------------------------
+# CLI
+# ----------------------------
+
+def parse_args():
+    p = argparse.ArgumentParser(description="LSTM + Price Action Daily Trader")
+    p.add_argument('--tickers', nargs='+', default=['NVDA','QBTS','AMZN','META','GOOGL','APLD'], help='Ticker symbols')
+    p.add_argument('--start', type=str, default='2017-01-01')
+    p.add_argument('--end', type=str, default=None)
+    p.add_argument('--train_until', type=str, default=None, help='YYYY-MM-DD cutoff for train')
+    p.add_argument('--test_from', type=str, default=None, help='YYYY-MM-DD start for test')
+    p.add_argument('--models_dir', type=str, default='./models')
+    p.add_argument('--signals_out', type=str, default='./signals.csv')
+    p.add_argument('--equity', type=float, default=100_000.0)
+    p.add_argument('--retrain', action='store_true', help='Force retrain models')
+    p.add_argument('--backtest', action='store_true')
+    p.add_argument('--place_orders', action='store_true', help='Submit orders via Broker (paper)')
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    mcfg = ModelConfig()
+    pacfg = PriceActionConfig()
+    risk = RiskConfig()
+    broker = Broker()
+
+    rows = []
+    for t in args.tickers:
+        try:
+            res = train_and_signal(t, args, mcfg, pacfg, risk, broker)
+            rows.append(res)
+        except Exception as e:
+            print(f"[WARN] {t}: {e}")
+
+    if rows:
+        df = pd.DataFrame(rows)
+        df.to_csv(args.signals_out, index=False)
+        print(f"\nSignals written to: {args.signals_out}")
+        print(df)
+    else:
+        print("No results.")
+
+
+if __name__ == '__main__':
+    main()
